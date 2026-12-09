@@ -1,5 +1,7 @@
 import os
 import random
+import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -22,6 +24,15 @@ GUARDAR_DEBUG_IMG = True
 ARCHIVO_LOG = None
 PAUSA_INACTIVIDAD_SEG = 10.0
 VENTANA_IGNORAR_BOT_SEG = 1.5
+INTERVALO_NORMAL_AVISO_SEG = 5.0
+INTERVALO_RAPIDO_AVISO_SEG = 0.75
+VENTANA_RAPIDA_AVISO_SEG = 14.0
+UMBRAL_AVISO_HUEVOS = 0.78
+TIEMPO_REARME_AVISO_SEG = 3.0
+ARCHIVO_SONIDO_ALERTA = "/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga"
+DURACION_ALERTA_SEG = 2.5
+ANCHO_CAPTURA_REFERENCIA = 2460
+ALTO_CAPTURA_REFERENCIA = 1080
 
 _lock_actividad = threading.Lock()
 _ultima_actividad_externa = 0.0
@@ -328,6 +339,141 @@ def tomar_captura_adb(device: str):
     return img
 
 
+def detectar_aviso_huevos(pantalla, plantilla) -> float:
+    sh, sw = pantalla.shape[:2]
+    escala = min(sw / ANCHO_CAPTURA_REFERENCIA, sh / ALTO_CAPTURA_REFERENCIA)
+    ancho = max(1, int(round(plantilla.shape[1] * escala)))
+    alto = max(1, int(round(plantilla.shape[0] * escala)))
+    plantilla_escala = cv2.resize(plantilla, (ancho, alto), interpolation=cv2.INTER_AREA if escala < 1 else cv2.INTER_CUBIC)
+
+    x1, x2 = int(sw * 0.20), int(sw * 0.80)
+    y1, y2 = int(sh * 0.05), int(sh * 0.35)
+    roi = pantalla[y1:y2, x1:x2]
+    if roi.shape[0] < alto or roi.shape[1] < ancho:
+        return 0.0
+
+    resultado = cv2.matchTemplate(roi, plantilla_escala, cv2.TM_CCOEFF_NORMED)
+    return float(cv2.minMaxLoc(resultado)[1])
+
+
+def notificar_aviso_huevos(similitud: float):
+    log("ALERTA", f"¡Huevos raros a la vista! Coincidencia visual={similitud:.3f}.")
+    if shutil.which("notify-send"):
+        subprocess.Popen(
+            ["notify-send", "-u", "critical", "Alerta del juego", "¡Huevos raros a la vista!"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    else:
+        log("WARN", "No se encontró notify-send; se usará la alerta sonora.")
+    threading.Thread(
+        target=reproducir_sonido_alerta,
+        name="alerta-sonido",
+        daemon=True,
+    ).start()
+
+
+def reproducir_sonido_alerta():
+    reproductor = next(
+        (cmd for cmd in ("pw-play", "paplay", "ffplay", "mpv", "aplay") if shutil.which(cmd)),
+        None,
+    )
+    tiene_sonido = os.path.isfile(ARCHIVO_SONIDO_ALERTA)
+    fin = time.monotonic() + DURACION_ALERTA_SEG
+    reproduccion_exitosa = False
+
+    while reproductor and tiene_sonido and time.monotonic() < fin:
+        restante = fin - time.monotonic()
+        if reproductor == "ffplay":
+            args = [reproductor, "-nodisp", "-autoexit", "-loglevel", "quiet", "-t", f"{restante:.2f}", ARCHIVO_SONIDO_ALERTA]
+        elif reproductor == "mpv":
+            args = [reproductor, "--no-video", "--really-quiet", f"--length={restante:.2f}", ARCHIVO_SONIDO_ALERTA]
+        else:
+            args = [reproductor, ARCHIVO_SONIDO_ALERTA]
+
+        try:
+            proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                proc.wait(timeout=restante)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                reproduccion_exitosa = True
+                return
+            if proc.returncode != 0:
+                log("WARN", f"El reproductor '{reproductor}' terminó con código {proc.returncode}; se usará la campana de terminal.")
+                break
+            reproduccion_exitosa = True
+        except OSError as exc:
+            log("WARN", f"No se pudo reproducir el sonido con '{reproductor}': {exc}")
+            break
+
+    if not reproduccion_exitosa:
+        while time.monotonic() < fin:
+            print("\a", end="", flush=True)
+            time.sleep(min(0.25, max(0.0, fin - time.monotonic())))
+
+
+def clasificar_estado_noche(texto: str) -> str | None:
+    normalizado = re.sub(r"[^a-z0-9]+", " ", texto.lower()).strip()
+    compacto = normalizado.replace(" ", "")
+    if "nocheen" in compacto or re.search(r"\bnoche\s+en\b", normalizado):
+        return "noche_en"
+    if re.search(r"\bnoche\b", normalizado):
+        return "noche_00"
+    return None
+
+
+def leer_estado_noche(pantalla) -> str | None:
+    sh, sw = pantalla.shape[:2]
+    x1, x2 = int(sw * 0.40), int(sw * 0.60)
+    y2 = int(sh * 0.09)
+    roi = pantalla[:y2, x1:x2]
+    ok, png = cv2.imencode(".png", roi)
+    if not ok:
+        return None
+    try:
+        proc = subprocess.run(
+            ["tesseract", "stdin", "stdout", "-l", "spa", "--psm", "7"],
+            input=png.tobytes(),
+            capture_output=True,
+            timeout=1.5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return clasificar_estado_noche(proc.stdout.decode(errors="replace"))
+
+
+def actualizar_monitor_aviso(pantalla, plantilla, estado: dict):
+    ahora = time.monotonic()
+    estado_noche = leer_estado_noche(pantalla)
+    if estado_noche == "noche_00" and estado["estado_noche_anterior"] != "noche_00":
+        if estado["ventana_rapida_hasta"] <= ahora:
+            log("INFO", "Detectado 'Noche' sin 'en'; se acelera la revisión durante la ventana del aviso.")
+        estado["ventana_rapida_hasta"] = ahora + VENTANA_RAPIDA_AVISO_SEG
+    estado["estado_noche_anterior"] = estado_noche
+
+    if plantilla is None:
+        return
+
+    similitud = detectar_aviso_huevos(pantalla, plantilla)
+    if similitud >= UMBRAL_AVISO_HUEVOS:
+        if estado["armado"]:
+            notificar_aviso_huevos(similitud)
+            estado["armado"] = False
+        estado["inicio_ausencia"] = None
+    elif estado["inicio_ausencia"] is None:
+        estado["inicio_ausencia"] = ahora
+    elif ahora - estado["inicio_ausencia"] >= TIEMPO_REARME_AVISO_SEG:
+        estado["armado"] = True
+
+
 def cumple_color_en_caja(pantalla, nombre: str, x: int, y: int, w: int, h: int) -> bool:
     regla = VERIFICACION_COLOR.get(nombre)
     if regla is None:
@@ -503,6 +649,13 @@ def cargar_objetivos(directorio: str = "objetivos") -> dict:
 def main():
     log("INFO", f"=== Iniciando bot ADB | Dispositivo={DEVICE} | Intervalo base={INTERVALO_BASE_SEG}s | Umbrales={UMBRALES} ===")
     objetivos = cargar_objetivos("objetivos")
+    plantilla_aviso = cv2.imread("objetivos/huevos_raros_zona.png", cv2.IMREAD_COLOR)
+    if plantilla_aviso is None:
+        log("WARN", "No se pudo cargar 'objetivos/huevos_raros_zona.png'; se desactiva la alerta de huevos raros.")
+    else:
+        log("INFO", "Detector de 'Huevos raros a la vista' preparado con plantilla visual.")
+    if shutil.which("tesseract") is None:
+        log("WARN", "No se encontró tesseract; no se podrá activar la ventana rápida por estado del contador.")
 
     if all(v is None for v in objetivos.values()):
         log("ERROR", "Ninguna plantilla válida en ./objetivos/. Revisa correr.png, iniciar0.png e iniciar1.png.")
@@ -516,13 +669,21 @@ def main():
         daemon=True,
     )
     monitor.start()
+    estado_aviso = {
+        "ventana_rapida_hasta": 0.0,
+        "estado_noche_anterior": None,
+        "armado": True,
+        "inicio_ausencia": time.monotonic(),
+    }
 
     ciclo = 0
+    proximo_ciclo_bot = 0.0
     try:
         while True:
             esperar_pausa_externa()
             ciclo += 1
             inicio = time.monotonic()
+            ejecutar_acciones = inicio >= proximo_ciclo_bot
             ratio_cambio = None
             acciones = 0
             log("DEBUG", f"--- Ciclo #{ciclo} iniciado ---")
@@ -534,60 +695,79 @@ def main():
                 if pantalla is None:
                     log("WARN", f"[Ciclo #{ciclo}] No se obtuvo captura válida.")
                 else:
+                    actualizar_monitor_aviso(pantalla, plantilla_aviso, estado_aviso)
                     ratio_cambio = calcular_ratio_cambio(pantalla)
                     if ratio_cambio is None:
                         log("DEBUG", "Primera captura guardada como referencia para medir cambios visuales.")
                     else:
                         log("DEBUG", f"Cambio visual detectado: {ratio_cambio * 100:.1f}% de píxeles.")
 
-                    # 1) Botón correr
-                    resultado = buscar_y_pulsar(DEVICE, pantalla, objetivos.get("correr"), "correr")
-                    if resultado is None:
-                        log("INFO", f"[Ciclo #{ciclo}] Captura descartada tras la pausa externa.")
-                        continue
-                    if resultado:
-                        acciones += 1
+                    if ejecutar_acciones:
+                        # 1) Botón correr
+                        resultado = buscar_y_pulsar(DEVICE, pantalla, objetivos.get("correr"), "correr")
+                        if resultado is None:
+                            log("INFO", f"[Ciclo #{ciclo}] Captura descartada tras la pausa externa.")
+                            continue
+                        if resultado:
+                            acciones += 1
 
-                    # 2) Secuencia iniciar0 -> pulsar -> esperar -> nueva captura -> buscar iniciar1 -> pulsar
-                    log("DEBUG", "[secuencia-iniciar] Buscando paso 1 ('iniciar0')...")
-                    resultado = buscar_y_pulsar(DEVICE, pantalla, objetivos.get("iniciar0"), "iniciar0")
-                    if resultado is None:
-                        log("INFO", f"[Ciclo #{ciclo}] Captura descartada tras la pausa externa.")
-                        continue
-                    if resultado:
-                        acciones += 1
-                        log("INFO", f"[secuencia-iniciar] 'iniciar0' pulsado. Esperando {ESPERA_POST_INICIAR0_SEG:.1f}s para buscar 'iniciar1'...")
-                        time.sleep(ESPERA_POST_INICIAR0_SEG)
+                        # 2) Secuencia iniciar0 -> pulsar -> esperar -> nueva captura -> buscar iniciar1 -> pulsar
+                        log("DEBUG", "[secuencia-iniciar] Buscando paso 1 ('iniciar0')...")
+                        resultado = buscar_y_pulsar(DEVICE, pantalla, objetivos.get("iniciar0"), "iniciar0")
+                        if resultado is None:
+                            log("INFO", f"[Ciclo #{ciclo}] Captura descartada tras la pausa externa.")
+                            continue
+                        if resultado:
+                            acciones += 1
+                            log("INFO", f"[secuencia-iniciar] 'iniciar0' pulsado. Esperando {ESPERA_POST_INICIAR0_SEG:.1f}s para buscar 'iniciar1'...")
+                            time.sleep(ESPERA_POST_INICIAR0_SEG)
 
-                        pantalla_paso2 = tomar_captura_adb(DEVICE)
-                        if pantalla_paso2 is not None:
-                            log("DEBUG", "[secuencia-iniciar] Buscando paso 2 ('iniciar1')...")
-                            resultado = buscar_y_pulsar(DEVICE, pantalla_paso2, objetivos.get("iniciar1"), "iniciar1")
-                            if resultado is None:
-                                log("INFO", f"[Ciclo #{ciclo}] Captura descartada tras la pausa externa.")
-                                continue
-                            if resultado:
-                                acciones += 1
+                            pantalla_paso2 = tomar_captura_adb(DEVICE)
+                            if pantalla_paso2 is not None:
+                                actualizar_monitor_aviso(pantalla_paso2, plantilla_aviso, estado_aviso)
+                                log("DEBUG", "[secuencia-iniciar] Buscando paso 2 ('iniciar1')...")
+                                resultado = buscar_y_pulsar(DEVICE, pantalla_paso2, objetivos.get("iniciar1"), "iniciar1")
+                                if resultado is None:
+                                    log("INFO", f"[Ciclo #{ciclo}] Captura descartada tras la pausa externa.")
+                                    continue
+                                if resultado:
+                                    acciones += 1
+                                else:
+                                    log("INFO", "[secuencia-iniciar] 'iniciar1' no encontrado tras pulsar 'iniciar0'.")
                             else:
-                                log("INFO", "[secuencia-iniciar] 'iniciar1' no encontrado tras pulsar 'iniciar0'.")
+                                log("WARN", "[secuencia-iniciar] No se pudo obtener segunda captura para 'iniciar1'.")
                         else:
-                            log("WARN", "[secuencia-iniciar] No se pudo obtener segunda captura para 'iniciar1'.")
+                            log("DEBUG", "[secuencia-iniciar] 'iniciar0' no detectado; se omite buscar 'iniciar1'.")
+                            buscar_objetivo(pantalla, objetivos.get("iniciar1"), "iniciar1")
                     else:
-                        log("DEBUG", "[secuencia-iniciar] 'iniciar0' no detectado; se omite buscar 'iniciar1'.")
-                        buscar_objetivo(pantalla, objetivos.get("iniciar1"), "iniciar1")
+                        log("DEBUG", f"[Ciclo #{ciclo}] Revisión de alerta solamente; las acciones siguen programadas para su intervalo normal.")
 
-                    if acciones == 0:
+                    if ejecutar_acciones and acciones == 0:
                         log("INFO", f"[Ciclo #{ciclo}] Sin coincidencias. No se pulsa nada.")
-                    else:
+                    elif acciones > 0:
                         log("INFO", f"[Ciclo #{ciclo}] Finalizado con {acciones} toque(s) ejecutado(s).")
 
-            transcurrido = time.monotonic() - inicio
-            intervalo_objetivo = calcular_siguiente_espera(ratio_cambio, acciones > 0)
-            espera = max(0.05, intervalo_objetivo - transcurrido)
+            ahora = time.monotonic()
+            if ejecutar_acciones:
+                intervalo_bot = calcular_siguiente_espera(ratio_cambio, acciones > 0)
+                proximo_ciclo_bot = inicio + intervalo_bot
+            else:
+                intervalo_bot = None
+
+            if ahora < estado_aviso["ventana_rapida_hasta"]:
+                intervalo_revision = INTERVALO_RAPIDO_AVISO_SEG
+            else:
+                intervalo_revision = INTERVALO_NORMAL_AVISO_SEG
+            espera_revision = max(0.05, intervalo_revision - (ahora - inicio))
+            espera = espera_revision
+            if proximo_ciclo_bot > ahora:
+                espera = min(espera, proximo_ciclo_bot - ahora)
+            elif ejecutar_acciones:
+                espera = min(espera, 0.05)
             log(
                 "DEBUG",
-                f"[Ciclo #{ciclo}] Duración={transcurrido:.2f}s. Próxima revisión en {espera:.2f}s "
-                f"(objetivo {intervalo_objetivo:.2f}s).",
+                f"[Ciclo #{ciclo}] Próxima captura de revisión en {espera:.2f}s; "
+                f"próximo ciclo de acciones en {max(0.0, proximo_ciclo_bot - ahora):.2f}s.",
             )
             esperar_intervalo_con_pausa(espera)
     finally:
